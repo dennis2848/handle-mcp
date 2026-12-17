@@ -1,0 +1,11 @@
+**
+!src/
+!src/**
+!README.md
+!LICENSE
+!pyproject.toml
+!hosted/
+!hosted/*.py
+!hosted/*.js
+**/__pycache__/
+**/.env*
