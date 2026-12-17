@@ -34,24 +34,14 @@ allowed = set("search_products search_recipes get_recipe list_recipes list_offer
 if os.getenv("ALLOW_CART")=="true":
     allowed.update(["set_cart_quantities","add_recipe_to_cart"])
 
-# One process, one owner. Restart revokes every outstanding grant.
-grants = {}
-def grant(kind,value,ttl):
-    now=time.monotonic()
-    for k in list(grants):
-        if grants[k][0]<=now:
-            del grants[k]
-    if len(grants)>=4096:
-        raise HTTPException(429)
-    token=secrets.token_urlsafe(40)
-    grants[kind,token]=(now+ttl,value)
-    return token
+from vault import Vault, STORES
+from fastapi.responses import HTMLResponse
+from contextlib import ExitStack
 
-def lookup(kind,token,consume=True):
-    key=(kind,token)
-    expiry,value=(grants.pop if consume else grants.get)(key,(0,None))
-    return value if expiry>time.monotonic() else None
-
+owners={owner}|{str(UUID(x.strip())) for x in os.getenv("ALLOWED_OIDS","").split(",") if x.strip()}
+vault=Vault(os.getenv("DB_PATH","/data/handle.sqlite3"),setting("VAULT_KEY"),[tenant,client,base])
+grant=vault.grant
+lookup=vault.lookup
 def challenge(verifier):
     return base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip("=")
 
@@ -79,10 +69,13 @@ async def start(request:Request):
         or q.get("resource",resource)!=resource or not q.get("state") or len(q["state"])>2048
         or q.get("code_challenge_method")!="S256" or not re.fullmatch(r"[A-Za-z0-9_-]{43}",q.get("code_challenge",""))):
         raise HTTPException(400)
+    return microsoft(q["state"],q["code_challenge"])
+
+def microsoft(client_state,pkce):
     nonce=secrets.token_urlsafe(32)
     verifier=secrets.token_urlsafe(48)
     cookie=secrets.token_urlsafe(32)
-    state=grant("state",(cookie,nonce,verifier,q["state"],q["code_challenge"]),600)
+    state=grant("state",(cookie,nonce,verifier,client_state,pkce),600)
     params=dict(client_id=client,redirect_uri=callback,response_type="code",scope="openid profile",
                 nonce=nonce,state=state,code_challenge_method="S256",code_challenge=challenge(verifier),prompt="select_account")
     res=RedirectResponse(ms+"/oauth2/v2.0/authorize?"+urlencode(params))
@@ -94,8 +87,8 @@ def verify(raw,nonce):
         key=keys.get_signing_key_from_jwt(raw).key
         data=jwt.decode(raw,key,algorithms=["RS256"],issuer=ms+"/v2.0",audience=client,
                         options={"require":["exp","iat","sub"]})
-        if data.get("nonce")==nonce and data.get("tid")==tenant and data.get("oid")==owner:
-            return True
+        if data.get("nonce")==nonce and data.get("tid")==tenant and data.get("oid") in owners:
+            return data["oid"]
     except jwt.PyJWTError:
         pass
     return False
@@ -108,9 +101,16 @@ async def finish(request:Request,state:str,code:str):
     async with httpx.AsyncClient() as h:
         res=await h.post(ms+"/oauth2/v2.0/token",data=dict(client_id=client,client_secret=secret,
             code=code,code_verifier=tx[2],grant_type="authorization_code",redirect_uri=callback))
-    if res.status_code!=200 or not await run_in_threadpool(verify,res.json().get("id_token",""),tx[1]):
+    user=await run_in_threadpool(verify,res.json().get("id_token",""),tx[1]) if res.status_code==200 else None
+    if not user:
         raise HTTPException(403)
-    params=urlencode(dict(code=grant("code",tx[4],90),state=tx[3],iss=base))
+    if tx[4] is None:
+        out=RedirectResponse(base+"/accounts",status_code=303)
+        out.set_cookie("__Host-accounts",grant("web",[user,secrets.token_urlsafe(32)],1800),
+                       secure=True,httponly=True,samesite="lax",max_age=1800)
+        out.delete_cookie("__Host-handle",secure=True)
+        return out
+    params=urlencode(dict(code=grant("code",[user,tx[4]],90),state=tx[3],iss=base))
     out=RedirectResponse(redirect+("&" if "?" in redirect else "?")+params,headers={"Cache-Control":"no-store"})
     out.delete_cookie("__Host-handle",secure=True)
     return out
@@ -130,26 +130,32 @@ async def exchange(request:Request):
     ok=False
     if form.get("resource",resource)==resource:
         if form.get("grant_type")=="authorization_code" and form.get("redirect_uri")==redirect:
-            ok=lookup("code",form.get("code"))==challenge(form.get("code_verifier",""))
+            record=lookup("code",form.get("code"))
+            if record and record[1]==challenge(form.get("code_verifier","")):
+                ok=record[0]
         elif form.get("grant_type")=="refresh_token":
             ok=lookup("refresh",form.get("refresh_token"))
-    if not ok:
+    if ok not in owners:
         return JSONResponse({"error":"invalid_grant"},400)
-    return JSONResponse(dict(access_token=grant("access",True,3600),token_type="Bearer",expires_in=3600,
-        scope="handle:access",refresh_token=grant("refresh",True,604800)),headers={"Cache-Control":"no-store"})
+    return JSONResponse(dict(access_token=grant("access",ok,3600),token_type="Bearer",expires_in=3600,
+        scope="handle:access",refresh_token=grant("refresh",ok,2592000)),headers={"Cache-Control":"no-store"})
 
 def authorize(header):
-    if not header.startswith("Bearer ") or not lookup("access",header[7:],False):
+    user=lookup("access",header[7:],False) if header.startswith("Bearer ") else None
+    if user not in owners:
         raise HTTPException(401,headers={"WWW-Authenticate":f'Bearer resource_metadata="{base}/.well-known/oauth-protected-resource/mcp"'})
 
-def forward(msg,version):
+    return user
+
+def forward(msg,version,user):
     if not lock.acquire(timeout=3):
         raise HTTPException(503)
     try:
         # Keep stdin open until the reply arrives. No retries on cart updates.
-        env={k:v for k,v in os.environ.items() if k.startswith("HANDLE_") or k in ("PATH","HOME","LANG")}
-        with subprocess.Popen(["handle-mcp"],stdin=subprocess.PIPE,stdout=subprocess.PIPE,
-                              stderr=subprocess.DEVNULL,text=True,env=env) as proc:
+        with ExitStack() as stack:
+            env=stack.enter_context(vault.home(user))
+            proc=stack.enter_context(subprocess.Popen(["handle-mcp"],stdin=subprocess.PIPE,stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL,text=True,env=env))
             timer=threading.Timer(85,proc.kill)
             timer.start()
             try:
@@ -188,7 +194,7 @@ def forward(msg,version):
 async def mcp(request:Request):
     if request.headers.get("origin") not in (None,base,"https://chatgpt.com"):
         raise HTTPException(403)
-    authorize(request.headers.get("authorization",""))
+    user=authorize(request.headers.get("authorization",""))
     raw=bytearray()
     async for chunk in request.stream():
         raw.extend(chunk)
@@ -208,4 +214,79 @@ async def mcp(request:Request):
     if method not in ("initialize","tools/list","tools/call") or (
         method=="tools/call" and str(msg.get("params",{}).get("name")) not in allowed):
         return dict(jsonrpc="2.0",id=msg["id"],error=dict(code=-32601,message="Method or tool unavailable"))
-    return await run_in_threadpool(forward,msg,request.headers.get("mcp-protocol-version","2025-06-18"))
+    return await run_in_threadpool(forward,msg,request.headers.get("mcp-protocol-version","2025-06-18"),user)
+
+def web_session(request):
+    record=lookup("web",request.cookies.get("__Host-accounts",""),False)
+    return record if record and record[0] in owners else None
+
+@app.get("/accounts")
+async def accounts(request:Request):
+    session=web_session(request)
+    if not session:
+        return microsoft(None,None)
+    user,csrf=session
+    linked=vault.accounts(user)
+    forms=[]
+    for store,label in zip(STORES,["Nemlig.com","BilkaToGo","REMA 1000"]):
+        status="Gemt" if store in linked else "Ingen konto"
+        remove='<button name="action" value="remove" formnovalidate>Fjern konto</button>' if store in linked else ""
+        ids='<label>Butiks-ID’er, valgfrit<input name="ids" placeholder="Adskil med komma"></label>' if store=="rema1000" else ""
+        forms.append(f"""<form method="post" action="/accounts">
+        <h2>{label} · {status}</h2>
+        <input type="hidden" name="csrf" value="{csrf}">
+        <input type="hidden" name="store" value="{store}">
+        <label>E-mail<input type="email" name="email" required autocomplete="off"></label>
+        <label>Adgangskode<input type="password" name="password" required autocomplete="off"></label>
+        {ids}<button name="action" value="connect">Forbind konto</button> {remove}</form>""")
+    notice={"error":"Login mislykkedes. En tidligere konto er bevaret.",
+            "saved":"Butikskonto gemt.","removed":"Butikskonto fjernet."}.get(request.query_params.get("result"),"")
+    return HTMLResponse(f"""<!doctype html><html lang="da"><meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1"><title>Mine butikker</title>
+    <style>body{{margin:3em auto;max-width:36em;padding:1em;font:16px system-ui;color:#153a34;background:#eff5f3}}
+    form{{padding:1.5em;margin:1em 0;background:white;border-radius:1em}}h2{{margin-top:0;font-size:1.2em}}
+    input,button{{padding:.7em;border:1px solid #aac1bc;border-radius:.4em;font:inherit}}
+    input{{display:block;width:100%;box-sizing:border-box;margin:.35em 0 1em}}
+    button{{background:#15584e;color:white;cursor:pointer;margin-bottom:.3em}}</style>
+    <h1>Mine butikker</h1><p>Adgangskoden bruges kun ved login. Vi gemmer butikkens session krypteret.
+    Et nyt login erstatter den tidligere konto i samme butik.</p><strong>{notice}</strong>
+    {''.join(forms)}<form method="post" action="/accounts"><input type="hidden" name="csrf" value="{csrf}">
+    <button name="action" value="logout">Log ud af denne side</button></form></html>""",
+    headers={"Cache-Control":"no-store","Content-Security-Policy":"default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'","Referrer-Policy":"no-referrer"})
+
+def change(user,store,action,form):
+    with lock:
+        if action=="remove":
+            vault.lookup("store",[user,store])
+            return "removed"
+        ids=form.get("ids","").replace(" ","") if store=="rema1000" else ""
+        if ids and not re.fullmatch(r"[a-zA-Z0-9_-]+(,[a-zA-Z0-9_-]+)*",ids):
+            return "error"
+        if action=="connect" and vault.connect(user,store,form.get("email","").strip(),form.get("password",""),ids):
+            return "saved"
+        return "error"
+
+@app.post("/accounts")
+async def update(request:Request):
+    session=web_session(request)
+    if not session or request.headers.get("origin")!=base:
+        raise HTTPException(403)
+    body=bytearray()
+    async for chunk in request.stream():
+        body.extend(chunk)
+        if len(body)>8192:
+            raise HTTPException(413)
+    form={k:v[0] for k,v in parse_qs(body.decode()).items()}
+    if not secrets.compare_digest(form.get("csrf","").encode(),session[1].encode()):
+        raise HTTPException(403)
+    action=form.get("action")
+    if action=="logout":
+        lookup("web",request.cookies["__Host-accounts"])
+        response=HTMLResponse("Logget ud.")
+        response.delete_cookie("__Host-accounts",secure=True)
+        return response
+    store=form.get("store")
+    if store not in STORES:
+        raise HTTPException(400)
+    result=await run_in_threadpool(change,session[0],store,action,form)
+    return RedirectResponse("/accounts?result="+result,status_code=303)
